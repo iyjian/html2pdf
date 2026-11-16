@@ -164,6 +164,8 @@ export class SnapshotService {
           '--disable-setuid-sandbox',
           // https://stackoverflow.com/questions/48297515/puppeteer-chromium-handle-crashing-memory-heavy-pages
           '--disable-dev-shm-usage',
+          // 图片代理可能重定向到集群内网地址，避免 Chromium 本地网络访问检查阻断 PDF 媒体加载。
+          '--disable-features=LocalNetworkAccessChecks',
           '--lang=zh',
           // '--single-process',
           '--no-zygote',
