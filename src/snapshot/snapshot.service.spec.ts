@@ -592,6 +592,45 @@ describe('SnapshotService', () => {
     monitor.dispose();
   });
 
+  it('network monitor should ignore media ERR_ABORTED but still reject other media failures', () => {
+    const page = new EventEmitter();
+    const monitor = (service as any).createUrlPdfNetworkMonitor(page);
+
+    const abortedMediaRequest = {
+      resourceType: () => 'media',
+      method: () => 'GET',
+      url: () => 'https://example.com/minio-img/test/student/answer/demo.mp4?X-Amz-Signature=1',
+      failure: () => ({ errorText: 'net::ERR_ABORTED' }),
+    };
+
+    page.emit('request', abortedMediaRequest);
+    page.emit('response', {
+      request: () => abortedMediaRequest,
+      status: () => 206,
+    });
+    page.emit('requestfailed', abortedMediaRequest);
+
+    expect(monitor.pending.size).toBe(0);
+    expect(() =>
+      (service as any).assertUrlPdfNetworkSucceeded(monitor),
+    ).not.toThrow();
+
+    const failedMediaRequest = {
+      resourceType: () => 'media',
+      method: () => 'GET',
+      url: () => 'https://example.com/minio-img/test/student/answer/broken.mp4',
+      failure: () => ({ errorText: 'net::ERR_CONNECTION_REFUSED' }),
+    };
+
+    page.emit('request', failedMediaRequest);
+    page.emit('requestfailed', failedMediaRequest);
+
+    expect(() =>
+      (service as any).assertUrlPdfNetworkSucceeded(monitor),
+    ).toThrow('media:GET example.com/minio-img/test/student/answer/broken.mp4');
+    monitor.dispose();
+  });
+
   it('url PDF final gate should wait for network again after media and DOM checks', async () => {
     const monitor = {
       pending: new Set(),

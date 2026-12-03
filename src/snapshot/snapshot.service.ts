@@ -858,6 +858,11 @@ export class SnapshotService {
       }
 
       monitor.pending.delete(request);
+      if (this.isIgnoredUrlPdfRequestFailure(request)) {
+        touch();
+        return;
+      }
+
       monitor.failures.set(this.getUrlPdfRequestKey(request), {
         resourceType: request.resourceType(),
         method: request.method(),
@@ -915,6 +920,16 @@ export class SnapshotService {
 
     // favicon 不影响 PDF 内容，并且目标页面当前会返回 404，避免它阻断整批导出。
     return !/\/favicon(?:\.[^/?#]+)?(?:[?#].*)?$/i.test(url);
+  }
+
+  private isIgnoredUrlPdfRequestFailure(request: HTTPRequest): boolean {
+    if (request.resourceType() !== 'media') {
+      return false;
+    }
+
+    // Chromium 加载音视频时会在读取元数据/首帧、Range seek 或缓冲区足够后主动中断流连接，
+    // 产生的 net::ERR_ABORTED 属于正常行为；真正的媒体失败仍由 HTTP 4xx/5xx、非中断网络错误和 waitUrlPdfMediaLoaded 兜底。
+    return request.failure?.()?.errorText === 'net::ERR_ABORTED';
   }
 
   private getUrlPdfRequestKey(request: HTTPRequest): string {
