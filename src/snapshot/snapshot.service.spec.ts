@@ -38,6 +38,39 @@ describe('SnapshotService', () => {
     expect(maxActiveCount).toBeLessThanOrEqual(2);
   });
 
+  it('sliceTasks should wait for running siblings before rejecting', async () => {
+    const events: string[] = [];
+    const thirdTask = jest.fn().mockResolvedValue(3);
+    const tasks = [
+      async () => {
+        events.push('first-started');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        events.push('first-failed');
+        throw new Error('first failed');
+      },
+      async () => {
+        events.push('second-started');
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        events.push('second-finished');
+        return 2;
+      },
+      thirdTask,
+    ];
+    jest
+      .spyOn((service as any).logger, 'error')
+      .mockImplementation(() => undefined);
+
+    await expect(service.sliceTasks(tasks, 2)).rejects.toThrow('first failed');
+
+    expect(events).toEqual([
+      'first-started',
+      'second-started',
+      'first-failed',
+      'second-finished',
+    ]);
+    expect(thirdTask).not.toHaveBeenCalled();
+  });
+
   it('sliceTasks should return an empty array when there are no tasks', async () => {
     await expect(service.sliceTasks([], 2)).resolves.toEqual([]);
   });
@@ -592,6 +625,63 @@ describe('SnapshotService', () => {
     monitor.dispose();
   });
 
+  it('network monitor should ignore cross-origin storage root probes but keep content failures', () => {
+    const page = Object.assign(new EventEmitter(), {
+      url: () => 'https://app.example.com/report/1',
+    });
+    const monitor = (service as any).createUrlPdfNetworkMonitor(page);
+    const rootProbeRequest = {
+      resourceType: () => 'fetch',
+      method: () => 'GET',
+      url: () => 'https://pic-bucket.example.com/?publicAccessBlock=',
+    };
+
+    page.emit('request', rootProbeRequest);
+    page.emit('response', {
+      request: () => rootProbeRequest,
+      status: () => 403,
+    });
+    page.emit('requestfinished', rootProbeRequest);
+
+    expect(() =>
+      (service as any).assertUrlPdfNetworkSucceeded(monitor),
+    ).not.toThrow();
+
+    const mediaMetadataRequest = {
+      resourceType: () => 'fetch',
+      method: () => 'GET',
+      url: () => 'https://pic-bucket.example.com/editor/file/broken.mp4',
+    };
+    page.emit('request', mediaMetadataRequest);
+    page.emit('response', {
+      request: () => mediaMetadataRequest,
+      status: () => 403,
+    });
+    page.emit('requestfinished', mediaMetadataRequest);
+
+    const sameOriginRootRequest = {
+      resourceType: () => 'fetch',
+      method: () => 'GET',
+      url: () => 'https://app.example.com/',
+    };
+    page.emit('request', sameOriginRootRequest);
+    page.emit('response', {
+      request: () => sameOriginRootRequest,
+      status: () => 500,
+    });
+    page.emit('requestfinished', sameOriginRootRequest);
+
+    expect(() =>
+      (service as any).assertUrlPdfNetworkSucceeded(monitor),
+    ).toThrow('页面存在 2 个关键资源请求失败');
+    expect(
+      monitor.failures.has(
+        'fetch:GET:https://pic-bucket.example.com/?publicAccessBlock=',
+      ),
+    ).toBe(false);
+    monitor.dispose();
+  });
+
   it('network monitor should ignore media ERR_ABORTED but still reject other media failures', () => {
     const page = new EventEmitter();
     const monitor = (service as any).createUrlPdfNetworkMonitor(page);
@@ -599,7 +689,8 @@ describe('SnapshotService', () => {
     const abortedMediaRequest = {
       resourceType: () => 'media',
       method: () => 'GET',
-      url: () => 'https://example.com/minio-img/test/student/answer/demo.mp4?X-Amz-Signature=1',
+      url: () =>
+        'https://example.com/minio-img/test/student/answer/demo.mp4?X-Amz-Signature=1',
       failure: () => ({ errorText: 'net::ERR_ABORTED' }),
     };
 

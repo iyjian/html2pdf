@@ -267,20 +267,33 @@ export class SnapshotService {
     // Execute in bounded batches to avoid opening too many pages at once.
     while (taskQueue.length > 0) {
       const currentTasks = taskQueue.splice(0, maxConcurrent);
-      const batchResults = await Promise.all(
+      const settledResults = await Promise.all(
         currentTasks.map((task) =>
-          task().catch((e) => {
-            // 客户端断开导致的失败不算任务失败，由 urlToPdf 统一按 warn 记录，避免污染错误监控。
-            if (!this.isUrlPdfAborted()) {
-              this.logger.error(
-                `PDF生成任务失败: ${this.getUrlPdfSafeErrorSummary(e)}`,
-              );
-            }
-            throw e;
-          }),
+          task().then(
+            (value) => ({ status: 'fulfilled' as const, value }),
+            (e) => {
+              // 客户端断开导致的失败不算任务失败，由 urlToPdf 统一按 warn 记录，避免污染错误监控。
+              if (!this.isUrlPdfAborted()) {
+                this.logger.error(
+                  `PDF生成任务失败: ${this.getUrlPdfSafeErrorSummary(e)}`,
+                );
+              }
+              return { status: 'rejected' as const, reason: e };
+            },
+          ),
         ),
       );
-      results.push(...batchResults);
+      const failedResult = settledResults.find(
+        (result) => result.status === 'rejected',
+      );
+      if (failedResult?.status === 'rejected') {
+        throw failedResult.reason;
+      }
+      settledResults.forEach((result) => {
+        if (result.status === 'fulfilled') {
+          results.push(result.value);
+        }
+      });
 
       // 3. 可选：添加批次间的延迟，避免资源竞争
       if (taskQueue.length > 0) {
@@ -858,7 +871,7 @@ export class SnapshotService {
       }
 
       monitor.pending.delete(request);
-      if (this.isIgnoredUrlPdfRequestFailure(request)) {
+      if (this.isIgnoredUrlPdfRequestFailure(request, page)) {
         touch();
         return;
       }
@@ -878,6 +891,10 @@ export class SnapshotService {
 
       const key = this.getUrlPdfRequestKey(request);
       if (response.status() >= 400) {
+        if (this.isIgnoredUrlPdfRequestFailure(request, page)) {
+          touch();
+          return;
+        }
         monitor.failures.set(key, {
           resourceType: request.resourceType(),
           method: request.method(),
@@ -922,14 +939,39 @@ export class SnapshotService {
     return !/\/favicon(?:\.[^/?#]+)?(?:[?#].*)?$/i.test(url);
   }
 
-  private isIgnoredUrlPdfRequestFailure(request: HTTPRequest): boolean {
-    if (request.resourceType() !== 'media') {
+  private isIgnoredUrlPdfRequestFailure(
+    request: HTTPRequest,
+    page: Page,
+  ): boolean {
+    if (request.resourceType() === 'media') {
+      // Chromium 加载音视频时会在读取元数据/首帧、Range seek 或缓冲区足够后主动中断流连接，
+      // 产生的 net::ERR_ABORTED 属于正常行为；真正的媒体失败仍由 HTTP 4xx/5xx、非中断网络错误和 waitUrlPdfMediaLoaded 兜底。
+      return request.failure?.()?.errorText === 'net::ERR_ABORTED';
+    }
+
+    if (
+      !['fetch', 'xhr'].includes(request.resourceType()) ||
+      request.method() !== 'GET'
+    ) {
       return false;
     }
 
-    // Chromium 加载音视频时会在读取元数据/首帧、Range seek 或缓冲区足够后主动中断流连接，
-    // 产生的 net::ERR_ABORTED 属于正常行为；真正的媒体失败仍由 HTTP 4xx/5xx、非中断网络错误和 waitUrlPdfMediaLoaded 兜底。
-    return request.failure?.()?.errorText === 'net::ERR_ABORTED';
+    try {
+      const requestUrl = new URL(request.url());
+      const pageUrl = new URL(page.url());
+      const probeParameters = new Set(['publicAccessBlock', 'policy']);
+      // 媒体 SDK 会向跨域存储 Bucket 根路径查询 publicAccessBlock/policy，
+      // 私有桶返回 403 属于预期；实际媒体文件的非 2xx 响应仍由对应路径和 DOM 检查拦截。
+      return (
+        requestUrl.origin !== pageUrl.origin &&
+        requestUrl.pathname === '/' &&
+        [...requestUrl.searchParams.keys()].every((key) =>
+          probeParameters.has(key),
+        )
+      );
+    } catch (e) {
+      return false;
+    }
   }
 
   private getUrlPdfRequestKey(request: HTTPRequest): string {
